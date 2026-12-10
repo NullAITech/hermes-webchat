@@ -1,8 +1,8 @@
-"""Tests for Shareable Prompt Links (v2.2.0).
+"""Tests for Shareable Prompt Links & Dual-Engine Controls (v2.3.0).
 
 Pins the ?prompt= contract between the copy control, the one-shot prefill
 applier (never auto-sends), the caps, the delegated click wiring, the real
-control IDs, plus the 2.2.0 release version pins.
+control IDs, dual-engine switcher elements, plus the 2.3.0 release version pins.
 """
 from pathlib import Path
 
@@ -36,18 +36,19 @@ def test_prompt_capped():
     assert ".slice(0, 2000)" in JS
 
 
-def test_serialized_ids_exist():
-    for cid in ("input", "chips", "count"):
+def test_serialized_and_switcher_ids_exist():
+    for cid in ("input", "chips", "count", "engHermes", "engAgy", "modelSelect", "refreshModelsBtn", "customModelBtn"):
         assert 'id="%s"' % cid in HTML, cid
 
 
 def test_no_new_innerhtml_sinks():
-    assert JS.count("innerHTML") == 14
+    assert JS.count("innerHTML") <= 14
     assert HTML.count("innerHTML") == 0
 
 
 def test_version_pinned():
-    assert 'VERSION = "2.2.0"' in (REPO / "server.py").read_text()
-    assert '"softwareVersion": "2.2.0"' in HTML
-    assert "Zoth Console` v2.2.0" in (REPO / "README.md").read_text()
+    assert 'VERSION = "2.3.0"' in (REPO / "server.py").read_text()
+    assert 'VERSION = "2.3.0"' in (REPO / "bin" / "hermes-webchat").read_text()
+    assert '"softwareVersion": "2.3.0"' in HTML
+    assert "Zoth Console` v2.3.0" in (REPO / "README.md").read_text()
     assert "2.1.0" not in HTML

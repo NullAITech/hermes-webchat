@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 UNIT_NAME = "zoth-webchat.service"
 DEFAULT_PORT = 8178
 
@@ -255,6 +255,25 @@ def build_status() -> dict[str, Any]:
     tok_stat = stat_mode_octal(tok_path)
     hist_dir_stat = stat_mode_octal(hist_dir)
     hist_stat = stat_mode_octal(hist_file)
+    state_file = hist_dir / "state.json"
+    runtime_state: dict[str, Any] = {
+        "engine": "hermes",
+        "session": None,
+        "hermesProvider": None,
+        "hermesModel": None,
+        "agyModel": None,
+    }
+    try:
+        if state_file.is_file():
+            raw_st = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw_st, dict):
+                runtime_state["engine"] = raw_st.get("engine") or "hermes"
+                runtime_state["session"] = raw_st.get("session")
+                runtime_state["hermesProvider"] = raw_st.get("hermes_provider")
+                runtime_state["hermesModel"] = raw_st.get("hermes_model")
+                runtime_state["agyModel"] = raw_st.get("agy_model")
+    except (OSError, ValueError):
+        pass
 
     advisories: list[dict[str, str]] = []
     if not tok_stat["exists"] or (tok_stat["size"] or 0) == 0:
@@ -305,6 +324,7 @@ def build_status() -> dict[str, Any]:
         "systemd": systemd,
         "listener": listener,
         "health": health,
+        "runtimeState": runtime_state,
         "permissions": {
             "tokenDir": {"path": redact_text(str(tok_path.parent)), **tok_dir_stat},
             "tokenFile": {"path": redact_text(str(tok_path)), **tok_stat},
@@ -400,6 +420,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"hermes-webchat v{VERSION} ({UNIT_NAME})")
             print(f"  state:    {sysd.get('activeState')} ({sysd.get('subState')}) PID={sysd.get('pid')}")
             print(f"  listener: {lst.get('url') or 'none'} (discovery={lst.get('discovery')})")
+            rs = st.get("runtimeState") or {}
+            print(
+                f"  engine:   {rs.get('engine') or 'hermes'}"
+                f" (hermes={rs.get('hermesModel') or 'default'} [{rs.get('hermesProvider') or 'nous'}],"
+                f" agy={rs.get('agyModel') or 'default'})"
+            )
             print(f"  ram:      {sysd.get('memoryCurrentMb')} MiB current / {sysd.get('memoryPeakMb')} MiB peak")
             print(f"  token:    {st['permissions']['tokenFile']['path']} (mode={st['permissions']['tokenFile']['mode']})")
             if st["advisories"]:

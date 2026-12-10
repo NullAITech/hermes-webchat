@@ -6,10 +6,16 @@ var $$ = function(s){ return Array.prototype.slice.call(document.querySelectorAl
 var log = $("#log"), input = $("#input"), sendBtn = $("#send"), gate = $("#gate"),
     app = $("#app"), count = $("#count"), hint = $("#hint"), jump = $("#jump"),
     offlineBanner = $("#offlineBanner"), offlineTitle = $("#offlineTitle"),
-    offlineMsg = $("#offlineMsg"), retryBtn = $("#retryBtn"), logoutBtn = $("#logoutBtn");
+    offlineMsg = $("#offlineMsg"), retryBtn = $("#retryBtn"), logoutBtn = $("#logoutBtn"),
+    hdrMark = $("#hdrMark"), engHermes = $("#engHermes"), engAgy = $("#engAgy"),
+    modelSelect = $("#modelSelect"), refreshModelsBtn = $("#refreshModelsBtn"),
+    customModelBtn = $("#customModelBtn"), customModelBar = $("#customModelBar"),
+    customModelInput = $("#customModelInput"), customProviderInput = $("#customProviderInput"),
+    customModelCancel = $("#customModelCancel");
 
 var state = {
   busy: false,
+  switching: false,
   job: null,
   es: null,
   lastReply: "",
@@ -18,6 +24,14 @@ var state = {
   started: 0,
   host: location.hostname || "host",
   session: "zoth-webchat",
+  engine: "hermes",
+  hermesProvider: "nous",
+  hermesModel: "",
+  agyModel: "",
+  agyConversation: "",
+  hermesBin: true,
+  agyBin: true,
+  catalog: null,
   messages: [],
   booted: false
 };
@@ -88,6 +102,10 @@ function clock(ts){
 
 function bytes(n){
   return n > 1023 ? (n / 1024).toFixed(1) + "k" : String(n);
+}
+
+function activeModelName(){
+  return state.engine === "agy" ? state.agyModel : state.hermesModel;
 }
 
 /* Clipboard helper with non-HTTPS tailnet HTTP textarea fallback */
@@ -228,27 +246,35 @@ function node(cls, metaHTML, bodyHTML){
   return el;
 }
 
-function metaUser(ts){
-  return '<span class="who">you</span><span>' + esc(clock(ts)) + "</span>";
+function metaUser(ts, engine){
+  var engTag = engine === "agy" ? '<span class="tag tag-agy">agy</span>' : "";
+  return '<span class="who">you</span><span>' + esc(clock(ts)) + "</span>" + engTag;
 }
 
-function metaAssist(extra){
-  return '<span class="who"><span aria-hidden="true">◈</span> hermes</span><span>host ' +
-    esc(state.host) + "</span>" + (extra || "") +
+function metaAssist(extra, engine, model){
+  var isAgy = engine === "agy";
+  var badge = isAgy
+    ? '<span class="who who-agy"><span aria-hidden="true">✦</span> agy</span>'
+    : '<span class="who"><span aria-hidden="true">◈</span> hermes</span>';
+  var modelTag = model
+    ? ('<span class="tag ' + (isAgy ? "tag-agy" : "tag-hermes") + '">' + esc(model) + "</span>")
+    : "";
+  return badge + "<span>host " + esc(state.host) + "</span>" + modelTag + (extra || "") +
     '<button type="button" class="copy" data-copy="1">Copy</button>';
 }
 
-function addUser(text, ts, record){
-  var el = node("user", metaUser(ts), "<p>" + inline(text) + "</p>");
-  if(record !== false){ state.messages.push({role: "user", text: String(text || ""), ts: ts || Date.now() / 1000}); }
+function addUser(text, ts, record, engine){
+  var el = node("user", metaUser(ts, engine), "<p>" + inline(text) + "</p>");
+  if(record !== false){ state.messages.push({role: "user", text: String(text || ""), ts: ts || Date.now() / 1000, engine: engine || state.engine}); }
   if(state.stick){ scrollDown(); }
   return el;
 }
 
-function addAssistant(text, ts, extra, secs, record){
-  var el = node("assistant", metaAssist(extra), render(text));
+function addAssistant(text, ts, extra, secs, record, engine, model){
+  var eng = engine || "hermes";
+  var el = node("assistant", metaAssist(extra, eng, model), render(text));
   state.lastReply = String(text || "");
-  if(record !== false){ state.messages.push({role: "assistant", text: String(text || ""), ts: ts || Date.now() / 1000, secs: secs}); }
+  if(record !== false){ state.messages.push({role: "assistant", text: String(text || ""), ts: ts || Date.now() / 1000, secs: secs, engine: eng, model: model || ""}); }
   if(state.stick){ scrollDown(); }
   return el;
 }
@@ -264,13 +290,16 @@ function emptyState(st){
   el.className = "empty";
   el.id = "empty";
   var netLabel = (st.tailnet || st.bind || location.hostname || "?") + ":" + (st.port || location.port || "");
+  var engLine = st.engine === "agy"
+    ? ("AGY · " + (st.agy_model || "default"))
+    : ("Hermes · " + (st.hermes_model || "default") + " (" + (st.hermes_provider || "nous") + ")");
   el.innerHTML =
-    '<h2><span aria-hidden="true">◈</span> live agent console</h2>' +
+    '<h2><span aria-hidden="true">◈</span> dual-engine live console</h2>' +
     '<dl class="kv">' +
       "<dt>host</dt><dd>" + esc(st.host || state.host) + "</dd>" +
       "<dt>endpoint</dt><dd>" + esc(netLabel) + " (private, no public ingress)</dd>" +
+      "<dt>engine</dt><dd>" + esc(engLine) + "</dd>" +
       "<dt>session</dt><dd>" + esc(st.session || "?") + " (pinned)</dd>" +
-      "<dt>agent cli</dt><dd>" + (st.hermes_bin ? "present on host" : "MISSING") + "</dd>" +
       "<dt>state</dt><dd>" + (st.busy ? "agent busy" : "ready") + " · " + esc(String(st.messages || 0)) + " messages logged</dd>" +
     "</dl>" +
     '<div class="seeds">' +
@@ -290,24 +319,266 @@ function showOffline(title, msg){
   app.hidden = true;
   offlineBanner.hidden = false;
   offlineTitle.textContent = title || "Console daemon unreachable";
-  offlineMsg.textContent = msg || "Could not contact the Hermes WebChat daemon. Verify tailnet connectivity and retry.";
+  offlineMsg.textContent = msg || "Could not contact the Zoth Console daemon. Verify tailnet connectivity and retry.";
+}
+
+/* ---------- engine & model switcher (pure DOM, zero innerHTML) ---------- */
+function syncEngineChrome(){
+  var isAgy = state.engine === "agy";
+  app.setAttribute("data-engine", isAgy ? "agy" : "hermes");
+  hdrMark.textContent = isAgy ? "✦" : "◈";
+
+  engHermes.classList.toggle("active", !isAgy);
+  engHermes.setAttribute("aria-pressed", !isAgy ? "true" : "false");
+  engAgy.classList.toggle("active", isAgy);
+  engAgy.setAttribute("aria-pressed", isAgy ? "true" : "false");
+
+  var disabled = state.busy || state.switching;
+  engHermes.disabled = disabled || !state.hermesBin;
+  engAgy.disabled = disabled || !state.agyBin;
+  modelSelect.disabled = disabled;
+  refreshModelsBtn.disabled = disabled;
+  customModelBtn.disabled = disabled;
+
+  customProviderInput.hidden = isAgy;
+  if(isAgy){
+    var shortConv = state.agyConversation ? ("agy:" + state.agyConversation.slice(0, 8)) : "agy:new";
+    $("#pillSession").textContent = shortConv;
+    $("#pillSession").setAttribute("title", state.agyConversation ? ("AGY conversation " + state.agyConversation) : "Fresh AGY conversation");
+    input.setAttribute("placeholder", "Ask AGY on " + state.host + "…");
+  } else {
+    $("#pillSession").textContent = state.session;
+    $("#pillSession").setAttribute("title", "Pinned Hermes session: " + state.session);
+    input.setAttribute("placeholder", "Ask Hermes on " + state.host + "…");
+  }
+}
+
+function populateModelSelect(){
+  var cat = state.catalog;
+  while(modelSelect.firstChild){ modelSelect.removeChild(modelSelect.firstChild); }
+
+  if(!cat){
+    var loadingOpt = document.createElement("option");
+    loadingOpt.value = "";
+    loadingOpt.textContent = activeModelName() || "Loading models…";
+    modelSelect.appendChild(loadingOpt);
+    return;
+  }
+
+  if(state.engine === "agy"){
+    var agyList = (cat.agy && cat.agy.models) ? cat.agy.models : [];
+    var groups = [
+      {label: "Gemini 4", items: []},
+      {label: "Orchestrator", items: []},
+      {label: "Claude 5.5", items: []},
+      {label: "Other AGY Models", items: []}
+    ];
+    agyList.forEach(function(m){
+      var id = String(m.id || "");
+      if(id.indexOf("orchestrator") !== -1){ groups[1].items.push(m); }
+      else if(id.indexOf("gemini") === 0){ groups[0].items.push(m); }
+      else if(id.indexOf("claude") === 0){ groups[2].items.push(m); }
+      else { groups[3].items.push(m); }
+    });
+    var matchedAgy = false;
+    groups.forEach(function(g){
+      if(!g.items.length){ return; }
+      var og = document.createElement("optgroup");
+      og.label = g.label;
+      g.items.forEach(function(m){
+        var opt = document.createElement("option");
+        opt.value = "agy::" + m.id;
+        opt.textContent = m.label || m.id;
+        if(m.id === state.agyModel){ opt.selected = true; matchedAgy = true; }
+        og.appendChild(opt);
+      });
+      modelSelect.appendChild(og);
+    });
+    if(!matchedAgy && state.agyModel){
+      var extraOpt = document.createElement("option");
+      extraOpt.value = "agy::" + state.agyModel;
+      extraOpt.textContent = state.agyModel;
+      extraOpt.selected = true;
+      modelSelect.insertBefore(extraOpt, modelSelect.firstChild);
+    }
+    return;
+  }
+
+  /* Hermes mode: group by provider (Nous Portal, Custom AGY Proxy, etc.) */
+  var provs = (cat.hermes && cat.hermes.providers) ? cat.hermes.providers : [];
+  var matchedHermes = false;
+  provs.forEach(function(p){
+    var models = p.models || [];
+    if(!models.length){ return; }
+    var og = document.createElement("optgroup");
+    og.label = (p.label || p.id) + " (--provider " + p.id + ")";
+    models.forEach(function(m){
+      var opt = document.createElement("option");
+      opt.value = p.id + "::" + m.id;
+      var suffix = m.tag === "free" ? " [free]" : (m.tag === "recommended" ? " ★" : "");
+      opt.textContent = m.id + suffix;
+      if(p.id === state.hermesProvider && m.id === state.hermesModel){
+        opt.selected = true;
+        matchedHermes = true;
+      }
+      og.appendChild(opt);
+    });
+    modelSelect.appendChild(og);
+  });
+  if(!matchedHermes && state.hermesModel){
+    var curOpt = document.createElement("option");
+    curOpt.value = (state.hermesProvider || "nous") + "::" + state.hermesModel;
+    curOpt.textContent = state.hermesModel + " (" + (state.hermesProvider || "nous") + ")";
+    curOpt.selected = true;
+    modelSelect.insertBefore(curOpt, modelSelect.firstChild);
+  }
+}
+
+async function loadModels(forceRefresh){
+  try{
+    var url = forceRefresh ? "/api/models?refresh=1" : "/api/models";
+    var r = await fetch(url, {credentials: "same-origin"});
+    if(r.status === 401){ showGate(); return null; }
+    if(!r.ok){ return null; }
+    var data = await r.json();
+    state.catalog = data;
+    if(data.engine){ state.engine = data.engine; }
+    if(data.hermes){
+      state.hermesBin = !!data.hermes.available;
+      if(data.hermes.provider){ state.hermesProvider = data.hermes.provider; }
+      if(data.hermes.model){ state.hermesModel = data.hermes.model; }
+    }
+    if(data.agy){
+      state.agyBin = !!data.agy.available;
+      if(data.agy.model){ state.agyModel = data.agy.model; }
+      state.agyConversation = data.agy.conversation || "";
+    }
+    populateModelSelect();
+    syncEngineChrome();
+    return data;
+  }catch(e){
+    return null;
+  }
+}
+
+async function switchEngine(nextEngine){
+  if(state.busy || state.switching || nextEngine === state.engine){ return; }
+  state.switching = true;
+  syncEngineChrome();
+  hint.textContent = "switching engine to " + nextEngine + "…";
+  hint.classList.remove("err");
+  try{
+    var r = await fetch("/api/engine", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({engine: nextEngine})
+    });
+    if(r.status === 401){ showGate(); return; }
+    var d = await r.json().catch(function(){ return {}; });
+    if(!r.ok){
+      addSystem("engine switch failed: " + (d.error || r.status));
+    } else {
+      state.engine = d.engine || nextEngine;
+      if(d.hermes_provider){ state.hermesProvider = d.hermes_provider; }
+      if(d.hermes_model){ state.hermesModel = d.hermes_model; }
+      if(d.agy_model){ state.agyModel = d.agy_model; }
+      if(d.agy_conversation !== undefined){ state.agyConversation = d.agy_conversation || ""; }
+      populateModelSelect();
+      addSystem(d.message || ("engine -> " + state.engine));
+    }
+  }catch(e){
+    addSystem("engine switch failed: network error");
+  }finally{
+    state.switching = false;
+    syncEngineChrome();
+    if(!state.busy){
+      hint.textContent = "Enter to send · Shift+Enter newline · /agy · /hermes · /model";
+    }
+  }
+}
+
+async function switchModel(engine, modelId, provider){
+  if(state.busy || state.switching || !modelId){ return false; }
+  state.switching = true;
+  syncEngineChrome();
+  hint.textContent = "switching " + engine + " model to " + modelId + "…";
+  hint.classList.remove("err");
+  var payload = {engine: engine, model: modelId};
+  if(engine === "hermes" && provider){ payload.provider = provider; }
+  try{
+    var r = await fetch("/api/model", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    });
+    if(r.status === 401){ showGate(); return false; }
+    var d = await r.json().catch(function(){ return {}; });
+    if(!r.ok){
+      addSystem("model switch failed: " + (d.error || r.status));
+      populateModelSelect();
+      return false;
+    }
+    if(engine === "agy"){
+      state.agyModel = d.agy_model || modelId;
+    } else {
+      state.hermesModel = d.hermes_model || modelId;
+      if(d.hermes_provider){ state.hermesProvider = d.hermes_provider; }
+    }
+    addSystem(
+      engine === "agy"
+        ? ("AGY model -> " + state.agyModel)
+        : ("Hermes model -> " + state.hermesModel + " (" + state.hermesProvider + ")")
+    );
+    populateModelSelect();
+    return true;
+  }catch(e){
+    addSystem("model switch failed: network error");
+    populateModelSelect();
+    return false;
+  }finally{
+    state.switching = false;
+    syncEngineChrome();
+    if(!state.busy){
+      hint.textContent = "Enter to send · Shift+Enter newline · /agy · /hermes · /model";
+    }
+  }
 }
 
 /* ---------- status ---------- */
 function paintStatus(st){
   state.host = st.host || location.hostname || "host";
   state.session = st.session || "zoth-webchat";
+  var prevEngine = state.engine;
+  var prevHm = state.hermesModel;
+  var prevHp = state.hermesProvider;
+  var prevAm = state.agyModel;
+
+  if(st.engine){ state.engine = st.engine; }
+  if(st.hermes_provider){ state.hermesProvider = st.hermes_provider; }
+  if(st.hermes_model){ state.hermesModel = st.hermes_model; }
+  if(st.agy_model){ state.agyModel = st.agy_model; }
+  if(st.agy_conversation !== undefined){ state.agyConversation = st.agy_conversation || ""; }
+  state.hermesBin = !!st.hermes_bin;
+  state.agyBin = st.agy_bin !== undefined ? !!st.agy_bin : true;
+
   var netHost = st.tailnet || st.bind || location.hostname || "—";
   $("#hdrHost").textContent = state.host + " · " + netHost;
   $("#pillNet").textContent = netHost + ":" + (st.port || "");
-  $("#pillSession").textContent = state.session;
-  input.setAttribute("placeholder", "Ask the Hermes agent on " + state.host + "…");
+
   var p = $("#pillState");
   p.classList.remove("on", "busy", "off");
-  if(!st.hermes_bin){ p.classList.add("off"); $("#stateText").textContent = "NO CLI"; }
+  var activeAvailable = state.engine === "agy" ? state.agyBin : state.hermesBin;
+  if(!activeAvailable){ p.classList.add("off"); $("#stateText").textContent = "NO CLI"; }
   else if(st.busy){ p.classList.add("busy"); $("#stateText").textContent = "BUSY"; }
   else { p.classList.add("on"); $("#stateText").textContent = "READY"; }
-  setBusy(!!st.busy, st.job);
+
+  setBusy(!!st.busy, st.job, st.job_engine, st.job_model);
+  if(prevEngine !== state.engine || prevHm !== state.hermesModel || prevHp !== state.hermesProvider || prevAm !== state.agyModel){
+    populateModelSelect();
+  }
+  syncEngineChrome();
 }
 
 async function refresh(){
@@ -343,29 +614,83 @@ async function refresh(){
   }
 }
 
-function setBusy(b, job){
+function setBusy(b, job, jobEngine, jobModel){
   state.busy = b;
   sendBtn.classList.toggle("stop", b);
   sendBtn.innerHTML = b ? '<span aria-hidden="true">■</span>' : '<span aria-hidden="true">↵</span>';
   sendBtn.setAttribute("aria-label", b ? "Stop the running turn" : "Send prompt");
   sendBtn.disabled = false;
-  hint.textContent = b ? "turn running — ■ stops it" : "Enter to send · Shift+Enter newline";
+  hint.textContent = b
+    ? ("turn running on " + (jobEngine || state.engine) + " — ■ stops it")
+    : "Enter to send · Shift+Enter newline · /agy · /hermes · /model";
   hint.classList.toggle("err", b);
-  if(b && !state.es && job){ attach(job); }
+  syncEngineChrome();
+  if(b && !state.es && job){ attach(job, jobEngine || state.engine, jobModel || activeModelName()); }
 }
 
 /* ---------- send / stream ---------- */
+async function tryLocalSlashCommand(text){
+  var trimmed = text.trim();
+  var lower = trimmed.toLowerCase();
+  if(lower === "/agy"){
+    await switchEngine("agy");
+    return true;
+  }
+  if(lower === "/hermes"){
+    await switchEngine("hermes");
+    return true;
+  }
+  if(lower === "/models"){
+    var cat = await loadModels(true);
+    if(cat){
+      if(state.engine === "agy"){
+        var ids = (cat.agy.models || []).map(function(m){ return m.id; });
+        addSystem("AGY models (" + ids.length + "): " + ids.join(", "));
+      } else {
+        var lines = (cat.hermes.providers || []).map(function(p){
+          return p.id + ": " + (p.models || []).slice(0, 12).map(function(m){ return m.id; }).join(", ");
+        });
+        addSystem("Hermes models · " + lines.join(" | "));
+      }
+    }
+    return true;
+  }
+  if(lower.indexOf("/model ") === 0){
+    var rest = trimmed.slice(7).trim();
+    if(!rest){ return false; }
+    var parts = rest.split(/\s+/);
+    var mId = parts[0];
+    var prov = "";
+    for(var i = 1; i < parts.length; i++){
+      if(parts[i] === "--provider" && parts[i + 1]){
+        prov = parts[i + 1];
+        break;
+      }
+    }
+    await switchModel(state.engine, mId, prov || (state.engine === "hermes" ? state.hermesProvider : ""));
+    return true;
+  }
+  return false;
+}
+
 async function send(){
   if(state.busy){ await stop(); return; }
   var text = input.value.trim();
   if(!text) return;
-  clearEmpty();
-  addUser(text, Date.now() / 1000);
   input.value = "";
   autosize();
   count.textContent = "0";
   PREF.set("draft", "");
-  hint.textContent = "dispatching to hermes…";
+
+  if(await tryLocalSlashCommand(text)){
+    return;
+  }
+
+  var sendEngine = state.engine;
+  var sendModel = activeModelName();
+  clearEmpty();
+  addUser(text, Date.now() / 1000, true, sendEngine);
+  hint.textContent = "dispatching to " + sendEngine + "…";
   hint.classList.remove("err");
   var res;
   try{
@@ -373,7 +698,7 @@ async function send(){
       method: "POST",
       credentials: "same-origin",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({text: text})
+      body: JSON.stringify({text: text, engine: sendEngine})
     });
   }catch(e){
     hint.textContent = "network error — tailnet down?";
@@ -389,17 +714,23 @@ async function send(){
   }
   state.started = Date.now();
   /* Single attach via setBusy(true, data.job) — never call attach() twice */
-  setBusy(true, data.job);
+  setBusy(true, data.job, data.engine || sendEngine, data.model || sendModel);
 }
 
-function attach(job){
+function attach(job, jobEngine, jobModel){
   if(!job) return;
   if(state.es && state.job === job){ return; }
   if(state.es){ try{ state.es.close(); }catch(e){} }
   state.job = job;
+  var eng = jobEngine || state.engine || "hermes";
+  var mdl = jobModel || activeModelName();
+  var streamWho = eng === "agy"
+    ? '<span class="who who-agy"><span aria-hidden="true">✦</span> agy</span>'
+    : '<span class="who"><span aria-hidden="true">◈</span> hermes</span>';
   var el = node(
     "assistant",
-    '<span class="who"><span aria-hidden="true">◈</span> hermes</span><span>streaming…</span>' +
+    streamWho + "<span>streaming…</span>" +
+      (mdl ? ('<span class="tag ' + (eng === "agy" ? "tag-agy" : "tag-hermes") + '">' + esc(mdl) + "</span>") : "") +
       '<button type="button" class="copy" data-copy="1">Copy</button>',
     '<span class="caret" aria-hidden="true"></span>'
   );
@@ -419,14 +750,16 @@ function attach(job){
     try{ es.close(); }catch(e){}
     state.es = null;
     state.job = null;
+    var doneEng = d.engine || eng;
+    var doneMdl = d.model || mdl;
     var secsVal = d.secs !== undefined && d.secs !== null ? String(d.secs) : ((Date.now() - state.started) / 1000).toFixed(1);
     var finalText = buf || "(no output)";
     body.innerHTML = render(finalText);
     var tags = '<span class="tag">' + esc(secsVal) + 's</span><span class="tag">' + esc(bytes(buf.length)) + "</span>";
     if(d.stopped){ tags += '<span class="tag">stopped</span>'; }
-    el.querySelector(".meta").innerHTML = metaAssist(tags);
+    el.querySelector(".meta").innerHTML = metaAssist(tags, doneEng, doneMdl);
     state.lastReply = buf;
-    state.messages.push({role: "assistant", text: finalText, ts: Date.now() / 1000, secs: secsVal});
+    state.messages.push({role: "assistant", text: finalText, ts: Date.now() / 1000, secs: secsVal, engine: doneEng, model: doneMdl});
     setBusy(false);
     refresh();
     if(state.stick){ scrollDown(); }
@@ -437,7 +770,7 @@ function attach(job){
       state.es = null;
       state.job = null;
       body.innerHTML = render(buf || "(stream interrupted)");
-      el.querySelector(".meta").innerHTML = metaAssist('<span class="tag">interrupted</span>');
+      el.querySelector(".meta").innerHTML = metaAssist('<span class="tag">interrupted</span>', eng, mdl);
       addSystem("stream closed — the turn may still be running on the host; press Status.");
       setBusy(false);
     }
@@ -472,17 +805,19 @@ function downloadFile(filename, content, mime){
 function exportMarkdown(){
   var stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   var lines = [
-    "# Zoth Console (Hermes WebChat) Transcript",
+    "# Zoth Console (Hermes & AGY WebChat) Transcript",
     "",
     "- **Host:** `" + state.host + "`",
+    "- **Engine:** `" + state.engine + "` (`" + (activeModelName() || "default") + "`)",
     "- **Session:** `" + state.session + "`",
     "- **Exported:** `" + new Date().toISOString() + "`",
     ""
   ];
   state.messages.forEach(function(m){
     var role = String(m.role || "system").toUpperCase();
+    var engInfo = m.engine ? (" [" + m.engine + (m.model ? " · " + m.model : "") + "]") : "";
     var ts = m.ts ? new Date(m.ts * 1000).toISOString() : "";
-    lines.push("## " + role + (ts ? " (" + ts + ")" : ""));
+    lines.push("## " + role + engInfo + (ts ? " (" + ts + ")" : ""));
     lines.push("");
     lines.push(String(m.text || ""));
     lines.push("");
@@ -496,6 +831,10 @@ function exportJson(){
   var payload = {
     service: "hermes-webchat",
     host: state.host,
+    engine: state.engine,
+    hermes_provider: state.hermesProvider,
+    hermes_model: state.hermesModel,
+    agy_model: state.agyModel,
     session: state.session,
     exportedAt: new Date().toISOString(),
     messageCount: state.messages.length,
@@ -569,6 +908,69 @@ retryBtn.addEventListener("click", function(){
   boot();
 });
 
+/* ---------- switcher control listeners ---------- */
+engHermes.addEventListener("click", function(){ switchEngine("hermes"); });
+engAgy.addEventListener("click", function(){ switchEngine("agy"); });
+
+modelSelect.addEventListener("change", function(){
+  var val = String(modelSelect.value || "");
+  if(!val || val.indexOf("::") === -1){ return; }
+  var idx = val.indexOf("::");
+  var prefix = val.slice(0, idx);
+  var modelId = val.slice(idx + 2);
+  if(state.engine === "agy"){
+    switchModel("agy", modelId, "");
+  } else {
+    switchModel("hermes", modelId, prefix);
+  }
+});
+
+refreshModelsBtn.addEventListener("click", async function(){
+  refreshModelsBtn.disabled = true;
+  var res = await loadModels(true);
+  refreshModelsBtn.disabled = state.busy || state.switching;
+  if(res){
+    var hCount = (res.hermes && res.hermes.providers)
+      ? res.hermes.providers.reduce(function(acc, p){ return acc + (p.models ? p.models.length : 0); }, 0)
+      : 0;
+    var aCount = (res.agy && res.agy.models) ? res.agy.models.length : 0;
+    addSystem("model catalog refreshed (" + hCount + " Hermes, " + aCount + " AGY)");
+  } else {
+    addSystem("failed to refresh model catalog");
+  }
+});
+
+customModelBtn.addEventListener("click", function(){
+  var open = customModelBar.hidden;
+  customModelBar.hidden = !open;
+  customModelBtn.classList.toggle("active", open);
+  customModelBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  if(open){
+    customModelInput.value = activeModelName() || "";
+    customProviderInput.value = state.hermesProvider || "nous";
+    customModelInput.focus();
+  }
+});
+
+customModelCancel.addEventListener("click", function(){
+  customModelBar.hidden = true;
+  customModelBtn.classList.remove("active");
+  customModelBtn.setAttribute("aria-expanded", "false");
+});
+
+customModelBar.addEventListener("submit", async function(ev){
+  ev.preventDefault();
+  var mId = customModelInput.value.trim();
+  if(!mId){ return; }
+  var prov = state.engine === "hermes" ? (customProviderInput.value.trim() || state.hermesProvider) : "";
+  var ok = await switchModel(state.engine, mId, prov);
+  if(ok){
+    customModelBar.hidden = true;
+    customModelBtn.classList.remove("active");
+    customModelBtn.setAttribute("aria-expanded", "false");
+  }
+});
+
 /* ---------- composer wiring ---------- */
 function autosize(){
   input.style.height = "auto";
@@ -585,7 +987,11 @@ input.addEventListener("keydown", function(ev){
 });
 sendBtn.addEventListener("click", send);
 document.addEventListener("keydown", function(ev){
-  if(ev.key === "/" && !app.hidden && document.activeElement !== input){ ev.preventDefault(); input.focus(); }
+  var tag = document.activeElement ? document.activeElement.tagName : "";
+  if(ev.key === "/" && !app.hidden && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT"){
+    ev.preventDefault();
+    input.focus();
+  }
 });
 
 log.addEventListener("click", function(ev){
@@ -596,10 +1002,10 @@ log.addEventListener("click", function(ev){
       ? code.querySelector("pre").innerText
       : (el && el.classList.contains("msg") && el.querySelector(".body") ? el.querySelector(".body").innerText : "");
     copyText(txt).then(function(){
-      var orig = b.innerHTML;
+      var orig = b.textContent;
       b.textContent = "✓ copied";
       b.classList.add("ok");
-      setTimeout(function(){ b.innerHTML = orig; b.classList.remove("ok"); }, 1400);
+      setTimeout(function(){ b.textContent = orig; b.classList.remove("ok"); }, 1400);
     }).catch(function(){ addSystem("clipboard unavailable in this browser context"); });
     return;
   }
@@ -620,7 +1026,7 @@ $("#chips").addEventListener("click", async function(ev){
     var st = await refresh();
     addSystem(
       st
-        ? ("host " + st.host + " · " + (st.tailnet || st.bind) + ":" + st.port + " · session " + st.session + " · " + st.messages + " messages · uptime " + Math.floor(st.uptime / 60) + "m")
+        ? ("host " + st.host + " · engine " + st.engine + " (" + (st.engine === "agy" ? st.agy_model : (st.hermes_model + " · " + st.hermes_provider)) + ") · session " + st.session + " · " + st.messages + " messages · uptime " + Math.floor(st.uptime / 60) + "m")
         : "status unavailable"
     );
   } else if(act === "sysinfo"){
@@ -629,24 +1035,32 @@ $("#chips").addEventListener("click", async function(ev){
     count.textContent = String(input.value.length);
     input.focus();
   } else if(act === "newsess"){
-    if(!confirm("Start a fresh agent session? The current session keeps its history in the log.")) return;
+    var label = state.engine === "agy"
+      ? "Start a fresh AGY conversation? Existing history stays in the log."
+      : "Start a fresh Hermes session? The current session keeps its history in the log.";
+    if(!confirm(label)) return;
     var r = await fetch("/api/session/new", {
       method: "POST",
       credentials: "same-origin",
       headers: {"Content-Type": "application/json"},
-      body: "{}"
+      body: JSON.stringify({engine: state.engine})
     });
     if(r.status === 401){ showGate(); return; }
     var d = await r.json().catch(function(){ return {}; });
-    addSystem("new agent session pinned: " + (d.session || "?"));
+    if(state.engine === "agy"){
+      state.agyConversation = "";
+      addSystem("fresh AGY conversation ready (model " + state.agyModel + ")");
+    } else {
+      addSystem("new Hermes session pinned: " + (d.session || "?"));
+    }
     refresh();
   } else if(act === "copylast"){
     if(!state.lastReply){ addSystem("nothing to copy yet"); return; }
     copyText(state.lastReply)
       .then(function(){
-        var orig = b.innerHTML;
+        var orig = b.textContent;
         b.textContent = "✓ copied";
-        setTimeout(function(){ b.innerHTML = orig; }, 1400);
+        setTimeout(function(){ b.textContent = orig; }, 1400);
       })
       .catch(function(){ addSystem("clipboard unavailable"); });
   } else if(act === "exportmd"){
@@ -707,7 +1121,11 @@ async function boot(){
   app.hidden = false;
   log.innerHTML = "";
   state.messages = [];
-  addSystem("Welcome to the tailnet-only console · new turns run: hermes --continue " + st.session + " -z …");
+  var activeSummary = st.engine === "agy"
+    ? ("AGY · " + (st.agy_model || "default"))
+    : ("Hermes · " + (st.hermes_model || "default") + " (" + (st.hermes_provider || "nous") + ") · session " + st.session);
+  addSystem("Dual-engine tailnet console ready · " + activeSummary);
+  loadModels(false);
   try{
     var r = await fetch("/api/history", {credentials: "same-origin"});
     if(r.status === 401){ showGate(); return; }
@@ -716,12 +1134,12 @@ async function boot(){
     if(!msgs.length){ emptyState(st); }
     else{
       msgs.forEach(function(m){
-        if(m.role === "user"){ addUser(m.text, m.ts); }
+        if(m.role === "user"){ addUser(m.text, m.ts, true, m.engine); }
         else if(m.role === "assistant"){
           var secsTag = (m.secs !== undefined && m.secs !== null && m.secs !== "")
             ? '<span class="tag">' + esc(String(m.secs)) + "s</span>"
             : "";
-          addAssistant(m.text, m.ts, secsTag, m.secs);
+          addAssistant(m.text, m.ts, secsTag, m.secs, true, m.engine, m.model);
         } else {
           addSystem(m.text, true);
         }

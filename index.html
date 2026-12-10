@@ -5,19 +5,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#06070a">
-<title>Zoth Console · Hermes WebChat</title>
-<meta name="description" content="Private tailnet-only web console for the local Hermes Agent CLI with fail-closed bearer auth, SSE streaming, and dual light/dark themes.">
+<title>Zoth Console · Hermes &amp; AGY WebChat</title>
+<meta name="description" content="Private tailnet-only dual-engine web console for local Hermes Agent CLI and Antigravity CLI (AGY) with live engine switching, model selection, fail-closed bearer auth, and SSE streaming.">
 <meta name="robots" content="noindex, nofollow">
-<meta property="og:title" content="Zoth Console · Hermes WebChat">
-<meta property="og:description" content="Private tailnet-only web console for the local Hermes Agent CLI with fail-closed bearer authentication and live SSE streaming.">
+<meta property="og:title" content="Zoth Console · Hermes &amp; AGY WebChat">
+<meta property="og:description" content="Private tailnet-only dual-engine web console for Hermes and AGY with live model switching, fail-closed bearer auth, and SSE streaming.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://github.com/1nc0gn30/hermes-webchat">
 <meta property="og:image" content="https://zoth.nullai.tech/og-image.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@1nc0gn30">
 <meta name="twitter:creator" content="@1nc0gn30">
-<meta name="twitter:title" content="Zoth Console · Hermes WebChat">
-<meta name="twitter:description" content="Private tailnet-only web console for the local Hermes Agent CLI with fail-closed auth and dual themes.">
+<meta name="twitter:title" content="Zoth Console · Hermes &amp; AGY WebChat">
+<meta name="twitter:description" content="Private tailnet-only dual-engine web console for Hermes and AGY with live model switching and dual themes.">
 <meta name="twitter:image" content="https://zoth.nullai.tech/og-image.png">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
@@ -29,7 +29,7 @@
   <div id="offlineBanner" class="offline-banner" role="alert" hidden>
     <div class="offline-inner">
       <strong id="offlineTitle">Console daemon unreachable</strong>
-      <p id="offlineMsg">Could not contact the local Hermes WebChat daemon. Verify tailnet connectivity and token configuration, then retry.</p>
+      <p id="offlineMsg">Could not contact the local Zoth Console daemon. Verify tailnet connectivity and token configuration, then retry.</p>
       <div class="offline-actions">
         <button id="retryBtn" type="button" class="btn-secondary">Retry Connection</button>
         <button type="button" class="btn-secondary theme-toggle" data-theme-toggle="1" aria-label="Switch color theme">
@@ -49,7 +49,7 @@
         </button>
       </div>
       <h1 id="gateHeading">Zoth Console</h1>
-      <p class="gate-sub">Tailnet-only Hermes WebChat. Enter the bearer access token stored on the host at<br><code>~/.config/zoth-webchat/token</code></p>
+      <p class="gate-sub">Tailnet-only Hermes &amp; AGY WebChat. Enter the bearer access token stored on the host at<br><code>~/.config/zoth-webchat/token</code></p>
       <label for="gateInput" class="sr-only">Access token</label>
       <input id="gateInput" type="password" name="token" placeholder="access token" aria-label="Access token" autocomplete="current-password" spellcheck="false" required>
       <button id="gateBtn" type="submit" class="btn-primary">Unlock Console</button>
@@ -58,24 +58,60 @@
   </section>
 
   <!-- Active Authenticated Console -->
-  <section id="app" class="app" aria-labelledby="appHeading" hidden>
+  <section id="app" class="app" data-engine="hermes" aria-labelledby="appHeading" hidden>
     <header class="hdr">
-      <div class="hdr-l">
-        <span class="mark" aria-hidden="true">◈</span>
-        <h1 id="appHeading" class="title">ZOTH CONSOLE</h1>
-        <span class="sub" id="hdrHost">host</span>
+      <div class="hdr-top">
+        <div class="hdr-l">
+          <span id="hdrMark" class="mark" aria-hidden="true">◈</span>
+          <h1 id="appHeading" class="title">ZOTH CONSOLE</h1>
+          <span class="sub" id="hdrHost">host</span>
+        </div>
+        <div class="hdr-r">
+          <span class="pill" id="pillState" title="agent state"><i class="dot" aria-hidden="true"></i><b id="stateText">—</b></span>
+          <span class="pill net" id="pillNet" title="tailnet endpoint">—</span>
+          <span class="pill sess" id="pillSession" title="pinned agent session">—</span>
+          <button type="button" class="hdr-btn theme-toggle" data-theme-toggle="1" aria-label="Switch color theme">
+            <span aria-hidden="true" data-theme-icon="1">☀</span> <span data-theme-label="1">Light</span>
+          </button>
+          <button type="button" id="logoutBtn" class="hdr-btn" aria-label="Lock console and sign out">
+            <span aria-hidden="true">🔒</span> Lock
+          </button>
+        </div>
       </div>
-      <div class="hdr-r">
-        <span class="pill" id="pillState" title="agent state"><i class="dot" aria-hidden="true"></i><b id="stateText">—</b></span>
-        <span class="pill net" id="pillNet" title="tailnet endpoint">—</span>
-        <span class="pill sess" id="pillSession" title="pinned agent session">—</span>
-        <button type="button" class="hdr-btn theme-toggle" data-theme-toggle="1" aria-label="Switch color theme">
-          <span aria-hidden="true" data-theme-icon="1">☀</span> <span data-theme-label="1">Light</span>
-        </button>
-        <button type="button" id="logoutBtn" class="hdr-btn" aria-label="Lock console and sign out">
-          <span aria-hidden="true">🔒</span> Lock
-        </button>
+
+      <!-- Dual-Engine & Live Model Switcher Strip -->
+      <div class="ctrl-bar" aria-label="Engine and model controls">
+        <div class="engine-seg" role="group" aria-label="Active agent engine">
+          <button type="button" id="engHermes" class="eng-btn active" data-engine="hermes" aria-pressed="true">
+            <span aria-hidden="true">◈</span> Hermes
+          </button>
+          <button type="button" id="engAgy" class="eng-btn" data-engine="agy" aria-pressed="false">
+            <span aria-hidden="true">✦</span> AGY
+          </button>
+        </div>
+        <div class="model-ctrl">
+          <label for="modelSelect" class="sr-only">Active model</label>
+          <select id="modelSelect" class="model-select" aria-label="Select active model">
+            <option value="">Loading models…</option>
+          </select>
+          <button type="button" id="refreshModelsBtn" class="ctrl-icon-btn" title="Refresh available models" aria-label="Refresh available models">
+            <span aria-hidden="true">↻</span>
+          </button>
+          <button type="button" id="customModelBtn" class="ctrl-icon-btn" title="Enter custom model ID" aria-label="Enter custom model ID" aria-expanded="false" aria-controls="customModelBar">
+            <span aria-hidden="true">✎</span>
+          </button>
+        </div>
       </div>
+
+      <!-- Optional Inline Custom Model Entry -->
+      <form id="customModelBar" class="custom-model-bar" autocomplete="off" hidden>
+        <label for="customModelInput" class="sr-only">Custom model ID</label>
+        <input id="customModelInput" type="text" placeholder="model id (e.g. anthropic/claude-opus-5.5 or gemini-4-neon-xhigh)" aria-label="Custom model ID" spellcheck="false">
+        <label for="customProviderInput" class="sr-only">Provider slug (Hermes only)</label>
+        <input id="customProviderInput" type="text" placeholder="provider (nous / custom)" aria-label="Provider slug for Hermes" spellcheck="false">
+        <button type="submit" id="customModelApply" class="btn-secondary">Apply</button>
+        <button type="button" id="customModelCancel" class="btn-secondary" aria-label="Cancel custom model entry">✕</button>
+      </form>
     </header>
 
     <div class="log-wrap">
@@ -95,12 +131,12 @@
         <button type="button" data-act="clearview"><span aria-hidden="true">✕</span> Clear view</button>
       </div>
       <div class="row">
-        <label for="input" class="sr-only">Prompt for Hermes agent</label>
-        <textarea id="input" rows="1" placeholder="Ask the Hermes agent…" aria-label="Prompt for Hermes agent" spellcheck="false" autocomplete="off"></textarea>
+        <label for="input" class="sr-only">Prompt for active agent</label>
+        <textarea id="input" rows="1" placeholder="Ask the Hermes agent…" aria-label="Prompt for active agent" spellcheck="false" autocomplete="off"></textarea>
         <button id="send" class="send" type="button" aria-label="Send prompt"><span aria-hidden="true">↵</span></button>
       </div>
       <div class="foot">
-        <span id="hint">Enter to send · Shift+Enter newline</span>
+        <span id="hint">Enter to send · Shift+Enter newline · /agy · /hermes · /model</span>
         <span id="count" aria-live="off">0</span>
       </div>
     </div>
@@ -124,12 +160,12 @@
   "@graph": [
     {
       "@type": "WebApplication",
-      "name": "Zoth Console (Hermes WebChat)",
+      "name": "Zoth Console (Hermes & AGY WebChat)",
       "url": "https://github.com/1nc0gn30/hermes-webchat",
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": "Linux",
-      "softwareVersion": "2.2.0",
-      "description": "Tailnet-only web console for the local Hermes Agent CLI with fail-closed bearer authentication, SSE streaming, and dual light/dark themes.",
+      "softwareVersion": "2.3.0",
+      "description": "Tailnet-only dual-engine web console for local Hermes Agent CLI and Antigravity CLI (AGY) with live engine switching, model selection, fail-closed bearer authentication, SSE streaming, and dual light/dark themes.",
       "offers": {
         "@type": "Offer",
         "price": "0",
@@ -154,7 +190,7 @@
           "name": "What does Hermes WebChat (Zoth Console) do?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "It provides a private tailnet-only browser console for invoking the local Hermes Agent CLI pinned to a dedicated session and streaming real stdout over Server-Sent Events (SSE)."
+            "text": "It provides a private tailnet-only dual-engine browser console for invoking both the local Hermes Agent CLI and Antigravity CLI (AGY), with one-tap engine switching, per-engine model selection, pinned sessions, and real-time Server-Sent Events (SSE) streaming."
           }
         },
         {

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-Zoth Hermes Web Console (v2.2.0)
+Zoth Hermes Web Console (v2.3.0)
 ================================
-Tailnet-only chat console for the Hermes Agent CLI on this workstation.
+Tailnet-only dual-engine chat console for Hermes Agent CLI and Google Antigravity
+CLI (AGY) on this workstation, with live engine switching and per-engine model
+selection.
 
 Exposure model: binds the Tailscale interface address ONLY (100.x) by default
 (or explicit WEBCHAT_HOST / WEBCHAT_BIND), so it is reachable from the user's
@@ -10,11 +12,14 @@ own devices on the tailnet and from nowhere else. Traffic is WireGuard-encrypted
 by Tailscale; a fail-closed bearer token stored in an HttpOnly SameSite=Strict
 cookie provides a second layer.
 
-Every turn is a real Hermes CLI invocation:
-
+Hermes turns execute:
     hermes --continue <session> -z "<prompt>"
+    (model switches apply via `hermes --continue <session> -z "/model <id> --provider <slug>"`)
 
-Subprocess stdout is streamed to the browser over SSE as it is produced.
+AGY turns execute:
+    agy -p "<prompt>" --model <id> [--conversation <id>] --dangerously-skip-permissions --output-format stream-json
+
+Subprocess output is streamed to the browser over SSE as it is produced.
 Stdlib only. Zero external dependencies.
 """
 
@@ -25,22 +30,37 @@ import json
 import os
 import queue
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 HOME = os.path.expanduser("~")
 HERMES_HOME = os.environ.get("HERMES_HOME") or os.path.join(HOME, ".hermes")
 HERMES_BIN = os.environ.get(
     "WEBCHAT_HERMES_BIN",
     os.path.join(HERMES_HOME, "hermes-agent", ".hermes", "bin", "hermes"),
 )
+AGY_BIN = (
+    os.environ.get("WEBCHAT_AGY_BIN")
+    or shutil.which("agy")
+    or os.path.join(HOME, ".local", "bin", "agy")
+)
+AGY_SETTINGS_PATH = os.path.expanduser(
+    os.environ.get("WEBCHAT_AGY_SETTINGS")
+    or os.path.join(HOME, ".gemini", "antigravity-cli", "settings.json")
+)
+AGY_PROXY_URL = os.environ.get(
+    "WEBCHAT_AGY_PROXY_URL", "http://127.0.0.1:18000/v1/models"
+).strip()
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 HISTORY_DIR = os.path.expanduser(
     os.environ.get("WEBCHAT_HISTORY_DIR") or os.path.join(HERMES_HOME, "webchat")
@@ -65,9 +85,38 @@ MAX_JOB_BYTES = 2 * 1024 * 1024  # 2 MiB
 SSE_QUEUE_MAX = 256
 LOGIN_WINDOW_SECS = 60.0
 LOGIN_MAX_FAILURES = 5
+CATALOG_TTL_SECS = 60.0
 COOKIE = "zc_token"
 
+ENGINE_CHOICES = ("hermes", "agy")
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+CONV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{4,95}$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+FALLBACK_AGY_MODELS: list[dict[str, str]] = [
+    {"id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)"},
+    {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+    {"id": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium)"},
+    {"id": "gemini-4-neon-low", "label": "Gemini 4 Neon (Low)"},
+    {"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)"},
+    {"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)"},
+    {"id": "gemini-4-carbon-low", "label": "Gemini 4 Carbon (Low)"},
+    {"id": "gemini-4-hydrogen-xhigh", "label": "Gemini 4 Hydrogen (XHigh)"},
+    {"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)"},
+    {"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)"},
+    {"id": "gemini-4-hydrogen-low", "label": "Gemini 4 Hydrogen (Low)"},
+    {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"},
+    {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"},
+    {"id": "gemini-pro-orchestrator-argon", "label": "Orchestrator (Argon)"},
+    {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
+    {"id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 (Medium)"},
+    {"id": "claude-opus-5-5-low", "label": "Claude Opus 5.5 (Low)"},
+    {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
+    {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)"},
+    {"id": "claude-sonnet-5-5-low", "label": "Claude Sonnet 5.5 (Low)"},
+]
 
 CSP_HEADER = (
     "default-src 'self'; "
@@ -110,23 +159,167 @@ def _validate_session_name(name: str) -> str | None:
     return None
 
 
-def _load_persisted_session() -> str:
+def _validate_engine(engine: str) -> str | None:
+    clean = str(engine or "").strip().lower()
+    if clean in ENGINE_CHOICES:
+        return clean
+    return None
+
+
+def _validate_provider(provider: str) -> str | None:
+    clean = str(provider or "").strip()
+    if PROVIDER_RE.match(clean):
+        return clean
+    return None
+
+
+def _validate_model(model: str) -> str | None:
+    clean = str(model or "").strip()
+    if MODEL_RE.match(clean):
+        return clean
+    return None
+
+
+def _validate_conversation(conv: str) -> str | None:
+    clean = str(conv or "").strip()
+    if CONV_RE.match(clean):
+        return clean
+    return None
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _read_hermes_config_defaults() -> tuple[str, str]:
+    """Read default Hermes (provider, model) from ~/.hermes/config.yaml without PyYAML."""
+    cfg_path = os.path.join(HERMES_HOME, "config.yaml")
+    provider = "nous"
+    model = "deepseek/deepseek-v4.1-flash-1017"
+    try:
+        with open(cfg_path, "r", encoding="utf-8", errors="replace") as fh:
+            in_model = False
+            for raw in fh:
+                line = raw.rstrip("\r\n")
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if not line.startswith((" ", "\t")):
+                    in_model = stripped == "model:"
+                    continue
+                if in_model:
+                    k, sep, v = stripped.partition(":")
+                    if not sep:
+                        continue
+                    key = k.strip()
+                    val = v.strip().strip("'\"")
+                    if key == "default":
+                        vm = _validate_model(val)
+                        if vm:
+                            model = vm
+                    elif key == "provider":
+                        vp = _validate_provider(val)
+                        if vp:
+                            provider = vp
+    except OSError:
+        pass
+    return provider, model
+
+
+def _read_agy_default_model() -> str:
+    """Resolve initial AGY model ID from settings.json or known defaults."""
+    fallback = "gemini-4-neon-xhigh"
+    try:
+        with open(AGY_SETTINGS_PATH, "r", encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+        raw = str((data or {}).get("model") or "").strip()
+        if not raw:
+            return fallback
+        vm = _validate_model(raw)
+        if vm:
+            return vm
+        # Map human display label like "Gemini 4 Neon (XHigh)" to slug
+        low = raw.lower()
+        for entry in FALLBACK_AGY_MODELS:
+            if entry["label"].lower() == low:
+                return entry["id"]
+    except (OSError, ValueError):
+        pass
+    return fallback
+
+
+def _load_persisted_state() -> dict[str, str]:
     env_sess = _validate_session_name(os.environ.get("WEBCHAT_SESSION", "zoth-webchat"))
     default_sess = env_sess or "zoth-webchat"
+    cfg_provider, cfg_model = _read_hermes_config_defaults()
+    agy_default = _read_agy_default_model()
+
+    state = {
+        "session": default_sess,
+        "engine": "hermes",
+        "hermes_provider": cfg_provider,
+        "hermes_model": cfg_model,
+        "agy_model": agy_default,
+        "agy_conversation": "",
+    }
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, dict):
-            saved = _validate_session_name(data.get("session", ""))
-            if saved:
-                return saved
+            s = _validate_session_name(data.get("session", ""))
+            if s:
+                state["session"] = s
+            eng = _validate_engine(data.get("engine", ""))
+            if eng:
+                state["engine"] = eng
+            hp = _validate_provider(data.get("hermes_provider", ""))
+            if hp:
+                state["hermes_provider"] = hp
+            hm = _validate_model(data.get("hermes_model", ""))
+            if hm:
+                state["hermes_model"] = hm
+            am = _validate_model(data.get("agy_model", ""))
+            if am:
+                state["agy_model"] = am
+            ac = _validate_conversation(data.get("agy_conversation", ""))
+            if ac:
+                state["agy_conversation"] = ac
     except (OSError, ValueError):
         pass
-    return default_sess
+    return state
 
 
-def _save_persisted_session(session_name: str) -> None:
-    payload = json.dumps({"session": session_name, "updated_at": time.time()}) + "\n"
+def _save_persisted_state(
+    session_name: str,
+    engine: str,
+    hermes_provider: str,
+    hermes_model: str,
+    agy_model: str,
+    agy_conversation: str,
+) -> None:
+    payload = (
+        json.dumps(
+            {
+                "session": session_name,
+                "engine": engine,
+                "hermes_provider": hermes_provider,
+                "hermes_model": hermes_model,
+                "agy_model": agy_model,
+                "agy_conversation": agy_conversation,
+                "updated_at": time.time(),
+            }
+        )
+        + "\n"
+    )
     try:
         _write_private_file(STATE_PATH, payload, append=False)
     except OSError:
@@ -134,7 +327,343 @@ def _save_persisted_session(session_name: str) -> None:
 
 
 _ensure_private_dir(HISTORY_DIR)
-SESSION = _load_persisted_session()
+_INIT_STATE = _load_persisted_state()
+SESSION = _INIT_STATE["session"]
+ENGINE = _INIT_STATE["engine"]
+HERMES_PROVIDER = _INIT_STATE["hermes_provider"]
+HERMES_MODEL = _INIT_STATE["hermes_model"]
+AGY_MODEL = _INIT_STATE["agy_model"]
+AGY_CONVERSATION = _INIT_STATE["agy_conversation"]
+
+
+def _persist_current_state_locked() -> None:
+    _save_persisted_state(
+        SESSION,
+        ENGINE,
+        HERMES_PROVIDER,
+        HERMES_MODEL,
+        AGY_MODEL,
+        AGY_CONVERSATION,
+    )
+
+
+# ---------- Model catalog discovery (cached, loopback-only) ----------
+_catalog_lock = threading.Lock()
+_catalog_cache: dict[str, object] = {"ts": 0.0, "data": None}
+
+
+def _fetch_loopback_proxy_models() -> list[dict[str, str]]:
+    if not _is_loopback_http_url(AGY_PROXY_URL):
+        return []
+    try:
+        req = urllib.request.Request(AGY_PROXY_URL, method="GET")
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            raw = resp.read(262144).decode("utf-8", errors="replace")
+        obj = json.loads(raw)
+        items = obj.get("data") if isinstance(obj, dict) else None
+        if not isinstance(items, list):
+            return []
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            mid = _validate_model(entry.get("id", ""))
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            label = str(entry.get("display_name") or entry.get("name") or mid).strip()
+            out.append({"id": mid, "label": label, "tag": "agy-proxy"})
+        return out
+    except Exception:
+        return []
+
+
+def _discover_hermes_nous_models() -> list[dict[str, str]]:
+    cache_dir = os.path.join(HERMES_HOME, "cache")
+    live_nous: set[str] = set()
+    em_path = os.path.join(cache_dir, "endpoint_model_metadata.json")
+    try:
+        with open(em_path, "r", encoding="utf-8", errors="replace") as fh:
+            em = json.load(fh)
+        if isinstance(em, dict):
+            for k, v in em.items():
+                if "nousresearch" in str(k).lower() and isinstance(v, dict):
+                    ms = v.get("models")
+                    if isinstance(ms, dict):
+                        live_nous.update(str(m) for m in ms.keys())
+    except (OSError, ValueError):
+        pass
+
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(mid: str, label: str = "", tag: str = "") -> None:
+        vm = _validate_model(mid)
+        if not vm or vm in seen:
+            return
+        if live_nous and vm not in live_nous:
+            return
+        seen.add(vm)
+        out.append({"id": vm, "label": (label or vm).strip(), "tag": tag})
+
+    # 1. Nous recommended models (free + paid)
+    nr_path = os.path.join(cache_dir, "nous_recommended_cache.json")
+    try:
+        with open(nr_path, "r", encoding="utf-8", errors="replace") as fh:
+            nr = json.load(fh)
+        if isinstance(nr, dict):
+            for entry in nr.values():
+                if not isinstance(entry, dict):
+                    continue
+                d = entry.get("data") or {}
+                if not isinstance(d, dict):
+                    continue
+                for m in d.get("freeRecommendedModels") or []:
+                    if isinstance(m, dict) and m.get("modelName"):
+                        _add(m["modelName"], m.get("displayName") or m["modelName"], "free")
+                for m in d.get("paidRecommendedModels") or []:
+                    if isinstance(m, dict) and m.get("modelName"):
+                        _add(m["modelName"], m.get("displayName") or m["modelName"], "recommended")
+    except (OSError, ValueError):
+        pass
+
+    # 2. Curated frontier models verified present on Nous Portal
+    oc_path = os.path.join(cache_dir, "openrouter_curated_catalog.json")
+    try:
+        with open(oc_path, "r", encoding="utf-8", errors="replace") as fh:
+            oc = json.load(fh)
+        curated = oc.get("curated") if isinstance(oc, dict) else None
+        if isinstance(curated, list):
+            for pair in curated:
+                if isinstance(pair, list) and pair:
+                    mid = str(pair[0])
+                    tag = str(pair[1]) if len(pair) > 1 and pair[1] else ""
+                    _add(mid, mid, tag)
+    except (OSError, ValueError):
+        pass
+
+    if not out:
+        for fallback_id in (
+            "deepseek/deepseek-v4.1-flash-1017",
+            "anthropic/claude-opus-5.5",
+            "anthropic/claude-sonnet-5.5",
+            "openai/gpt-6.2-astra",
+            "google/gemini-4-neon",
+            "x-ai/grok-4.7",
+            "z-ai/glm-5.3",
+            "upstage/solar-mini-4-5:free",
+        ):
+            out.append({"id": fallback_id, "label": fallback_id, "tag": ""})
+    return out
+
+
+def _discover_agy_models() -> list[dict[str, str]]:
+    env_json = os.environ.get("WEBCHAT_AGY_MODELS_JSON", "").strip()
+    if env_json:
+        try:
+            parsed = json.loads(env_json)
+            if isinstance(parsed, list):
+                out: list[dict[str, str]] = []
+                for item in parsed:
+                    if isinstance(item, dict):
+                        mid = _validate_model(item.get("id", ""))
+                        if mid:
+                            out.append({"id": mid, "label": str(item.get("label") or mid)})
+                    elif isinstance(item, str):
+                        mid = _validate_model(item)
+                        if mid:
+                            out.append({"id": mid, "label": mid})
+                if out:
+                    return out
+        except ValueError:
+            pass
+
+    if AGY_BIN and os.path.isfile(AGY_BIN):
+        try:
+            proc = subprocess.run(
+                [AGY_BIN, "models"],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                out = []
+                seen: set[str] = set()
+                for raw_line in proc.stdout.splitlines():
+                    cleaned = ANSI_RE.sub("", raw_line)
+                    if "\r" in cleaned:
+                        cleaned = cleaned.split("\r")[-1]
+                    cleaned = cleaned.strip()
+                    if not cleaned:
+                        continue
+                    parts = re.split(r"\s{2,}", cleaned, maxsplit=1)
+                    if len(parts) < 2:
+                        continue
+                    mid = _validate_model(parts[0])
+                    if not mid or mid in seen:
+                        continue
+                    seen.add(mid)
+                    out.append({"id": mid, "label": parts[1].strip()})
+                if out:
+                    return out
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    proxy = _fetch_loopback_proxy_models()
+    if proxy:
+        return [{"id": m["id"], "label": m["label"]} for m in proxy]
+
+    return [dict(m) for m in FALLBACK_AGY_MODELS]
+
+
+def get_models_catalog(force_refresh: bool = False) -> dict:
+    now = time.monotonic()
+    with _catalog_lock:
+        cached = _catalog_cache.get("data")
+        ts = float(_catalog_cache.get("ts") or 0.0)
+        if not force_refresh and cached is not None and (now - ts) < CATALOG_TTL_SECS:
+            base = cached
+        else:
+            nous_models = _discover_hermes_nous_models()
+            custom_models = _fetch_loopback_proxy_models()
+            agy_models = _discover_agy_models()
+            base = {
+                "nous_models": nous_models,
+                "custom_models": custom_models,
+                "agy_models": agy_models,
+                "refreshed_at": time.time(),
+            }
+            _catalog_cache["data"] = base
+            _catalog_cache["ts"] = now
+
+    with _state_lock:
+        cur_engine = ENGINE
+        cur_hp = HERMES_PROVIDER
+        cur_hm = HERMES_MODEL
+        cur_am = AGY_MODEL
+        cur_ac = AGY_CONVERSATION
+        cur_session = SESSION
+
+    providers: list[dict] = []
+    nous_list = list(base["nous_models"])
+    if cur_hp == "nous" and cur_hm and not any(m["id"] == cur_hm for m in nous_list):
+        nous_list.insert(0, {"id": cur_hm, "label": cur_hm, "tag": "active"})
+    providers.append({"id": "nous", "label": "Nous Portal", "models": nous_list})
+
+    custom_list = list(base["custom_models"])
+    if cur_hp == "custom" and cur_hm and not any(m["id"] == cur_hm for m in custom_list):
+        custom_list.insert(0, {"id": cur_hm, "label": cur_hm, "tag": "active"})
+    if custom_list:
+        providers.append(
+            {"id": "custom", "label": "Custom (AGY Proxy)", "models": custom_list}
+        )
+
+    if cur_hp not in ("nous", "custom"):
+        providers.append(
+            {
+                "id": cur_hp,
+                "label": cur_hp,
+                "models": [{"id": cur_hm, "label": cur_hm, "tag": "active"}],
+            }
+        )
+
+    agy_list = list(base["agy_models"])
+    if cur_am and not any(m["id"] == cur_am for m in agy_list):
+        agy_list.insert(0, {"id": cur_am, "label": cur_am})
+
+    return {
+        "ok": True,
+        "engine": cur_engine,
+        "session": cur_session,
+        "refreshed_at": base["refreshed_at"],
+        "hermes": {
+            "available": os.path.isfile(HERMES_BIN),
+            "provider": cur_hp,
+            "model": cur_hm,
+            "providers": providers,
+        },
+        "agy": {
+            "available": bool(AGY_BIN and os.path.isfile(AGY_BIN)),
+            "model": cur_am,
+            "conversation": cur_ac,
+            "models": agy_list,
+        },
+    }
+
+
+def _apply_hermes_model_switch(
+    session: str, model: str, provider: str | None, persist_global: bool = False
+) -> tuple[bool, str]:
+    """Apply `/model <model> [--provider <provider>] [--global]` on the active Hermes session."""
+    if not os.path.isfile(HERMES_BIN):
+        return False, "hermes binary not found on host"
+
+    slash = f"/model {model}"
+    if provider:
+        slash += f" --provider {provider}"
+    if persist_global:
+        slash += " --global"
+
+    env = dict(os.environ)
+    env["HERMES_HOME"] = HERMES_HOME
+    env["PATH"] = env.get("PATH", "") + ":/usr/local/bin:/usr/bin:/bin"
+
+    def _run(cmd: list[str]) -> tuple[int, str]:
+        proc = subprocess.run(
+            cmd,
+            cwd=HOME,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+        lines = []
+        banner = ("\u21aa restored workspace dir:", "[hermes]")
+        for ln in (proc.stdout or "").splitlines():
+            if ln.strip().startswith(banner) or ln.strip().startswith("session_id:"):
+                continue
+            lines.append(ln)
+        return proc.returncode, "\n".join(lines).strip()
+
+    try:
+        rc, out = _run([HERMES_BIN, "--continue", session, "-z", slash])
+        if rc != 0 and "No session found matching" in out:
+            rc, out = _run(
+                [
+                    HERMES_BIN,
+                    "chat",
+                    "--continue",
+                    session,
+                    "--create-if-missing",
+                    "--oneshot",
+                    "-Q",
+                    "-q",
+                    slash,
+                ]
+            )
+    except subprocess.TimeoutExpired:
+        return False, "hermes /model switch timed out"
+    except OSError as exc:
+        return False, f"failed to launch hermes: {exc}"
+
+    low = out.lower()
+    if (
+        rc != 0
+        or low.startswith("error:")
+        or "was not found in this provider" in low
+        or "isn't available" in low
+        or "unknown provider" in low
+        or "refusing this startup model override" in low
+    ):
+        return False, out or f"hermes exited with code {rc}"
+
+    return True, out or f"Model switched to {model}"
 
 
 # ---------- Token hot-reload (fail-closed) ----------
@@ -376,9 +905,20 @@ def _kill_process_group(proc: subprocess.Popen | None) -> None:
 
 
 class Job:
-    def __init__(self, text: str):
+    def __init__(
+        self,
+        text: str,
+        engine: str = "hermes",
+        model: str = "",
+        provider: str = "",
+        conversation: str = "",
+    ):
         self.id = uuid.uuid4().hex[:12]
         self.text = text
+        self.engine = engine
+        self.model = model
+        self.provider = provider
+        self.conversation = conversation
         self.chunks: list[str] = []
         self.total_bytes = 0
         self.truncated = False
@@ -449,19 +989,115 @@ class Job:
             return "".join(self.chunks).strip()
 
 
-def run_turn(job: Job, text: str, session: str) -> None:
+def _run_hermes_turn(
+    job: Job, text: str, session: str, hermes_model: str, hermes_provider: str
+) -> int:
     safe_session = _validate_session_name(session) or "zoth-webchat"
-    cmd = [HERMES_BIN, "--continue", safe_session, "-z", text]
     env = dict(os.environ)
     env["HERMES_HOME"] = HERMES_HOME
     env["PATH"] = env.get("PATH", "") + ":/usr/local/bin:/usr/bin:/bin"
-    rc = -1
+    banner = ("\u21aa restored workspace dir:", "[hermes]")
+
+    def _exec_hermes(cmd: list[str], stream: bool = True) -> tuple[int, str]:
+        proc: subprocess.Popen | None = None
+        collected: list[str] = []
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=HOME,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            job.proc = proc
+
+            def watchdog() -> None:
+                try:
+                    proc.wait(timeout=TURN_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    job.push("\n[console] turn exceeded %ds - terminating.\n" % TURN_TIMEOUT)
+                    _kill_process_group(proc)
+                except Exception:
+                    pass
+
+            threading.Thread(target=watchdog, daemon=True).start()
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    if line.strip().startswith(banner):
+                        continue
+                    collected.append(line)
+                    if stream and not line.strip().startswith("Error: No session found matching"):
+                        job.push(line)
+            return proc.wait(), "".join(collected)
+        finally:
+            if proc is not None and proc.poll() is None:
+                _kill_process_group(proc)
+
+    cmd = [HERMES_BIN, "--continue", safe_session, "-z", text]
+    rc, first_out = _exec_hermes(cmd, stream=True)
+    if (
+        rc != 0
+        and not job.stopped
+        and "No session found matching" in first_out
+    ):
+        # Auto-bootstrap a newly created titled session with the selected model, then run the turn
+        boot_model = hermes_model or "deepseek/deepseek-v4.1-flash-1017"
+        ok_boot, _ = _apply_hermes_model_switch(safe_session, boot_model, hermes_provider)
+        if ok_boot:
+            rc, _ = _exec_hermes(cmd, stream=True)
+        else:
+            rc, _ = _exec_hermes(
+                [
+                    HERMES_BIN,
+                    "chat",
+                    "--continue",
+                    safe_session,
+                    "--create-if-missing",
+                    "--oneshot",
+                    "-Q",
+                    "-q",
+                    text,
+                ],
+                stream=True,
+            )
+    return rc
+
+
+def _run_agy_turn(job: Job, text: str, agy_model: str, agy_conversation: str) -> int:
+    global AGY_CONVERSATION
+    if not AGY_BIN or not os.path.isfile(AGY_BIN):
+        job.push("[console] agy binary not found on host.\n")
+        return -1
+
+    cmd = [
+        AGY_BIN,
+        "-p",
+        text,
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+    ]
+    if agy_model:
+        cmd.extend(["--model", agy_model])
+    if agy_conversation:
+        cmd.extend(["--conversation", agy_conversation])
+
+    env = dict(os.environ)
+    env["PATH"] = env.get("PATH", "") + ":/usr/local/bin:/usr/bin:/bin"
+
     proc: subprocess.Popen | None = None
+    emitted_delta = False
+    captured_conv = agy_conversation
     try:
         proc = subprocess.Popen(
             cmd,
             cwd=HOME,
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -480,29 +1116,98 @@ def run_turn(job: Job, text: str, session: str) -> None:
                 pass
 
         threading.Thread(target=watchdog, daemon=True).start()
-        banner = ("\u21aa restored workspace dir:", "[hermes]")
+
         if proc.stdout is not None:
-            for line in proc.stdout:
-                if line.strip().startswith(banner):
+            for raw_line in proc.stdout:
+                stripped = raw_line.strip()
+                if not stripped:
                     continue
-                job.push(line)
-        rc = proc.wait()
-    except Exception as exc:
-        job.push("\n[console] failed to launch hermes: %s\n" % exc)
-        rc = -1
+                if stripped.startswith("{") and stripped.endswith("}"):
+                    try:
+                        ev = json.loads(stripped)
+                    except ValueError:
+                        job.push(raw_line)
+                        continue
+                    if not isinstance(ev, dict):
+                        job.push(raw_line)
+                        continue
+                    ev_type = ev.get("event")
+                    cid = ev.get("conversation_id")
+                    if not cid and isinstance(ev.get("result"), dict):
+                        cid = ev["result"].get("conversation_id")
+                    if not cid and isinstance(ev.get("step_update"), dict):
+                        cid = ev["step_update"].get("conversation_id")
+                    valid_cid = _validate_conversation(cid or "")
+                    if valid_cid and valid_cid != captured_conv:
+                        captured_conv = valid_cid
+                        job.conversation = valid_cid
+                        with _state_lock:
+                            AGY_CONVERSATION = valid_cid
+                            _persist_current_state_locked()
+
+                    if ev_type == "step_update":
+                        su = ev.get("step_update") or {}
+                        if isinstance(su, dict) and su.get("step_type") == "agent_response":
+                            delta = su.get("text_delta")
+                            if delta:
+                                emitted_delta = True
+                                job.push(str(delta))
+                    elif ev_type == "result":
+                        res = ev.get("result") or {}
+                        if isinstance(res, dict):
+                            resp_text = res.get("response")
+                            if resp_text and not emitted_delta:
+                                emitted_delta = True
+                                job.push(str(resp_text))
+                            err_text = res.get("error")
+                            if err_text and res.get("status") != "SUCCESS":
+                                job.push(f"\n[agy error] {err_text}\n")
+                    elif ev_type == "error":
+                        err_msg = ev.get("error") or ev.get("message") or stripped
+                        job.push(f"\n[agy error] {err_msg}\n")
+                else:
+                    job.push(raw_line)
+
+        return proc.wait()
     finally:
         if proc is not None and proc.poll() is None:
             _kill_process_group(proc)
+
+
+def run_turn(
+    job: Job,
+    text: str,
+    session: str,
+    engine: str = "hermes",
+    model: str = "",
+    provider: str = "",
+    agy_conversation: str = "",
+) -> None:
+    rc = -1
+    try:
+        if engine == "agy":
+            rc = _run_agy_turn(job, text, model, agy_conversation)
+        else:
+            rc = _run_hermes_turn(job, text, session, model, provider)
+    except Exception as exc:
+        job.push("\n[console] failed to launch %s: %s\n" % (engine, exc))
+        rc = -1
+    finally:
         job.finish(rc)
         body = job.body() or "(no output)"
-        append_history(
-            "assistant",
-            body,
-            rc=rc,
-            secs=job.secs,
-            job=job.id,
-            stopped=job.stopped,
-        )
+        extra: dict[str, object] = {
+            "rc": rc,
+            "secs": job.secs,
+            "job": job.id,
+            "stopped": job.stopped,
+            "engine": job.engine,
+            "model": job.model,
+        }
+        if job.engine == "hermes" and job.provider:
+            extra["provider"] = job.provider
+        if job.engine == "agy" and job.conversation:
+            extra["conversation"] = job.conversation
+        append_history("assistant", body, **extra)
         with _state_lock:
             if _cur["job"] is job:
                 _cur["job"] = None
@@ -515,7 +1220,7 @@ class WebchatHTTPServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ZothConsole/2.1"
+    server_version = "ZothConsole/2.3"
     sys_version = ""
     protocol_version = "HTTP/1.1"
 
@@ -609,6 +1314,7 @@ class Handler(BaseHTTPRequestHandler):
             "version": VERSION,
             "auth_required": True,
             "token_configured": bool(get_token()),
+            "engines": list(ENGINE_CHOICES),
         }
 
     def _require_auth(self) -> bool:
@@ -715,6 +1421,11 @@ class Handler(BaseHTTPRequestHandler):
             with _state_lock:
                 job = _cur["job"]
                 cur_session = SESSION
+                cur_engine = ENGINE
+                cur_hp = HERMES_PROVIDER
+                cur_hm = HERMES_MODEL
+                cur_am = AGY_MODEL
+                cur_ac = AGY_CONVERSATION
             turns, messages, last_secs = get_history_stats()
             self._json(
                 200,
@@ -725,10 +1436,18 @@ class Handler(BaseHTTPRequestHandler):
                     "tailnet": TAILNET,
                     "bind": BIND,
                     "port": getattr(self.server, "server_port", PORT),
+                    "engine": cur_engine,
                     "session": cur_session,
+                    "hermes_provider": cur_hp,
+                    "hermes_model": cur_hm,
+                    "agy_model": cur_am,
+                    "agy_conversation": cur_ac,
                     "busy": bool(job and not job.done),
                     "job": job.id if job else None,
+                    "job_engine": job.engine if job else None,
+                    "job_model": job.model if job else None,
                     "hermes_bin": os.path.isfile(HERMES_BIN),
+                    "agy_bin": bool(AGY_BIN and os.path.isfile(AGY_BIN)),
                     "uptime": int(time.time() - _started),
                     "turns": turns,
                     "messages": messages,
@@ -736,6 +1455,15 @@ class Handler(BaseHTTPRequestHandler):
                     "auth_required": True,
                 },
             )
+        elif path == "/api/models":
+            if not self._require_auth():
+                return
+            refresh_flag = (params.get("refresh") or [""])[0].strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            self._json(200, get_models_catalog(force_refresh=refresh_flag))
         elif path == "/api/history":
             if not self._require_auth():
                 return
@@ -774,7 +1502,15 @@ class Handler(BaseHTTPRequestHandler):
                 if job.done:
                     self._sse(
                         "done",
-                        {"rc": job.rc, "secs": job.secs, "stopped": job.stopped},
+                        {
+                            "rc": job.rc,
+                            "secs": job.secs,
+                            "stopped": job.stopped,
+                            "engine": job.engine,
+                            "model": job.model,
+                            "provider": job.provider,
+                            "conversation": job.conversation,
+                        },
                     )
                     return
                 job.clients.append(q)
@@ -788,7 +1524,15 @@ class Handler(BaseHTTPRequestHandler):
                 if item is None:
                     self._sse(
                         "done",
-                        {"rc": job.rc, "secs": job.secs, "stopped": job.stopped},
+                        {
+                            "rc": job.rc,
+                            "secs": job.secs,
+                            "stopped": job.stopped,
+                            "engine": job.engine,
+                            "model": job.model,
+                            "provider": job.provider,
+                            "conversation": job.conversation,
+                        },
                     )
                     return
                 self._sse("chunk", {"t": item})
@@ -830,7 +1574,7 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def do_POST(self) -> None:
-        global SESSION
+        global SESSION, ENGINE, HERMES_PROVIDER, HERMES_MODEL, AGY_MODEL, AGY_CONVERSATION
         if not self._validate_host():
             return
         if not self._is_origin_allowed():
@@ -872,7 +1616,133 @@ class Handler(BaseHTTPRequestHandler):
         if not self._require_auth():
             return
 
-        if path == "/api/send":
+        if path == "/api/engine":
+            next_eng = _validate_engine(body.get("engine", ""))
+            if not next_eng:
+                self._json(400, {"error": "invalid engine (must be 'hermes' or 'agy')"})
+                return
+            if next_eng == "agy" and not (AGY_BIN and os.path.isfile(AGY_BIN)):
+                self._json(400, {"error": "agy CLI binary not installed on host"})
+                return
+            if next_eng == "hermes" and not os.path.isfile(HERMES_BIN):
+                self._json(400, {"error": "hermes CLI binary not installed on host"})
+                return
+            with _state_lock:
+                job = _cur["job"]
+                if job and not job.done:
+                    self._json(409, {"error": "busy", "job": job.id})
+                    return
+                ENGINE = next_eng
+                _persist_current_state_locked()
+                cur_hp = HERMES_PROVIDER
+                cur_hm = HERMES_MODEL
+                cur_am = AGY_MODEL
+                cur_ac = AGY_CONVERSATION
+                cur_session = SESSION
+            active_model = cur_am if next_eng == "agy" else cur_hm
+            label = (
+                f"engine -> AGY ({cur_am})"
+                if next_eng == "agy"
+                else f"engine -> Hermes ({cur_hm} · {cur_hp})"
+            )
+            append_history("system", label, engine=next_eng, model=active_model)
+            self._json(
+                200,
+                {
+                    "ok": True,
+                    "engine": next_eng,
+                    "session": cur_session,
+                    "hermes_provider": cur_hp,
+                    "hermes_model": cur_hm,
+                    "agy_model": cur_am,
+                    "agy_conversation": cur_ac,
+                    "message": label,
+                },
+            )
+
+        elif path == "/api/model":
+            raw_eng = body.get("engine")
+            with _state_lock:
+                job = _cur["job"]
+                if job and not job.done:
+                    self._json(409, {"error": "busy", "job": job.id})
+                    return
+                target_eng = _validate_engine(raw_eng) if raw_eng is not None and str(raw_eng).strip() else ENGINE
+                cur_session = SESSION
+                cur_hp = HERMES_PROVIDER
+            if not target_eng:
+                self._json(400, {"error": "invalid engine (must be 'hermes' or 'agy')"})
+                return
+
+            model_id = _validate_model(body.get("model", ""))
+            if not model_id:
+                self._json(
+                    400,
+                    {"error": "invalid model name (must match ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$)"},
+                )
+                return
+
+            if target_eng == "agy":
+                with _state_lock:
+                    AGY_MODEL = model_id
+                    _persist_current_state_locked()
+                    cur_ac = AGY_CONVERSATION
+                msg = f"AGY model -> {model_id}"
+                append_history("system", msg, engine="agy", model=model_id)
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "engine": "agy",
+                        "model": model_id,
+                        "agy_model": model_id,
+                        "agy_conversation": cur_ac,
+                        "message": msg,
+                    },
+                )
+                return
+
+            # Hermes model switch
+            raw_prov = body.get("provider")
+            if raw_prov is not None and str(raw_prov).strip() != "":
+                prov_id = _validate_provider(raw_prov)
+                if not prov_id:
+                    self._json(400, {"error": "invalid provider slug"})
+                    return
+            else:
+                prov_id = cur_hp
+
+            persist_global = bool(body.get("persist_global", False))
+            ok, detail = _apply_hermes_model_switch(
+                cur_session, model_id, prov_id, persist_global=persist_global
+            )
+            if not ok:
+                self._json(400, {"error": detail})
+                return
+
+            with _state_lock:
+                HERMES_MODEL = model_id
+                if prov_id:
+                    HERMES_PROVIDER = prov_id
+                _persist_current_state_locked()
+                final_prov = HERMES_PROVIDER
+
+            msg = f"Hermes model -> {model_id}" + (f" ({final_prov})" if final_prov else "")
+            append_history("system", msg, engine="hermes", model=model_id, provider=final_prov)
+            self._json(
+                200,
+                {
+                    "ok": True,
+                    "engine": "hermes",
+                    "model": model_id,
+                    "provider": final_prov,
+                    "hermes_model": model_id,
+                    "hermes_provider": final_prov,
+                    "message": detail,
+                },
+            )
+
+        elif path == "/api/send":
             text = str(body.get("text") or "").strip()
             if not text:
                 self._json(400, {"error": "text required"})
@@ -880,23 +1750,70 @@ class Handler(BaseHTTPRequestHandler):
             if len(text) > MAX_TEXT:
                 self._json(400, {"error": "text too long (max %d)" % MAX_TEXT})
                 return
+
+            raw_eng = body.get("engine")
+            override_eng: str | None = None
+            if raw_eng is not None and str(raw_eng).strip() != "":
+                override_eng = _validate_engine(raw_eng)
+                if not override_eng:
+                    self._json(400, {"error": "invalid engine"})
+                    return
+
             with _state_lock:
                 job = _cur["job"]
                 if job and not job.done:
                     self._json(409, {"error": "busy", "job": job.id})
                     return
-                new = Job(text)
+                active_engine = override_eng or ENGINE
+                cur_session = SESSION
+                active_model = AGY_MODEL if active_engine == "agy" else HERMES_MODEL
+                active_provider = "" if active_engine == "agy" else HERMES_PROVIDER
+                active_conv = AGY_CONVERSATION if active_engine == "agy" else ""
+
+                new = Job(
+                    text,
+                    engine=active_engine,
+                    model=active_model,
+                    provider=active_provider,
+                    conversation=active_conv,
+                )
                 _jobs[new.id] = new
                 if len(_jobs) > 60:
                     for k in list(_jobs)[:-30]:
                         _jobs.pop(k, None)
                 _cur["job"] = new
-                cur_session = SESSION
-            append_history("user", text, job=new.id)
+
+            user_extra: dict[str, object] = {
+                "job": new.id,
+                "engine": active_engine,
+                "model": active_model,
+            }
+            if active_provider:
+                user_extra["provider"] = active_provider
+            append_history("user", text, **user_extra)
             threading.Thread(
-                target=run_turn, args=(new, text, cur_session), daemon=True
+                target=run_turn,
+                args=(
+                    new,
+                    text,
+                    cur_session,
+                    active_engine,
+                    active_model,
+                    active_provider,
+                    active_conv,
+                ),
+                daemon=True,
             ).start()
-            self._json(200, {"job": new.id, "session": cur_session})
+            self._json(
+                200,
+                {
+                    "job": new.id,
+                    "session": cur_session,
+                    "engine": active_engine,
+                    "model": active_model,
+                    "provider": active_provider,
+                },
+            )
 
         elif path == "/api/stop":
             with _state_lock:
@@ -921,6 +1838,35 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"kept": kept})
 
         elif path == "/api/session/new":
+            raw_eng = body.get("engine")
+            with _state_lock:
+                target_eng = (
+                    _validate_engine(raw_eng)
+                    if raw_eng is not None and str(raw_eng).strip() != ""
+                    else ENGINE
+                )
+            if not target_eng:
+                self._json(400, {"error": "invalid engine"})
+                return
+
+            if target_eng == "agy":
+                with _state_lock:
+                    AGY_CONVERSATION = ""
+                    _persist_current_state_locked()
+                    cur_session = SESSION
+                    cur_am = AGY_MODEL
+                append_history("system", f"new AGY conversation started (model {cur_am})", engine="agy", model=cur_am)
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "engine": "agy",
+                        "session": cur_session,
+                        "agy_conversation": "",
+                    },
+                )
+                return
+
             raw_sess = body.get("session")
             if raw_sess is not None and str(raw_sess).strip() != "":
                 validated = _validate_session_name(str(raw_sess))
@@ -935,9 +1881,9 @@ class Handler(BaseHTTPRequestHandler):
                 next_session = "zoth-webchat-%d" % int(time.time())
             with _state_lock:
                 SESSION = next_session
-            _save_persisted_session(next_session)
-            append_history("system", "new agent session: %s" % next_session)
-            self._json(200, {"session": next_session})
+                _persist_current_state_locked()
+            append_history("system", "new agent session: %s" % next_session, engine="hermes")
+            self._json(200, {"session": next_session, "engine": "hermes"})
 
         else:
             self._json(404, {"error": "not found"})
@@ -949,8 +1895,19 @@ def main() -> None:
     httpd.allowed_hosts = _build_allowed_hosts(BIND, actual_port, TAILNET)
     tok_state = "token" if get_token() else "fail-closed(no-token)"
     print(
-        "Zoth Hermes Web Console v%s -> http://%s:%d  (session=%s, auth=%s, tailnet=%s)"
-        % (VERSION, BIND, actual_port, SESSION, tok_state, TAILNET or "down"),
+        "Zoth Dual-Engine Web Console v%s -> http://%s:%d  (engine=%s, session=%s, hermes=%s/%s, agy=%s, auth=%s, tailnet=%s)"
+        % (
+            VERSION,
+            BIND,
+            actual_port,
+            ENGINE,
+            SESSION,
+            HERMES_PROVIDER,
+            HERMES_MODEL,
+            AGY_MODEL,
+            tok_state,
+            TAILNET or "down",
+        ),
         flush=True,
     )
     try:
